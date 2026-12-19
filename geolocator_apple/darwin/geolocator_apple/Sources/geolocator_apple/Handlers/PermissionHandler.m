@@ -16,6 +16,25 @@
 
 @end
 
+#if TARGET_OS_OSX
+// A new macOS manager can report "not determined" until its first callback,
+// even when the app already has permission. Each background check owns its
+// delegate so concurrent reads cannot complete a permission request.
+API_AVAILABLE(macos(11.0))
+@interface GeolocatorAuthorizationReport : NSObject <CLLocationManagerDelegate>
+@property (nonatomic) BOOL received;
+@end
+
+@implementation GeolocatorAuthorizationReport
+
+- (void)locationManagerDidChangeAuthorization:(CLLocationManager *)manager {
+  self.received = YES;
+  CFRunLoopStop(CFRunLoopGetCurrent());
+}
+
+@end
+#endif
+
 @implementation PermissionHandler
 
 - (CLLocationManager *) getLocationManager {
@@ -27,7 +46,27 @@
 }
 
 - (CLAuthorizationStatus) checkPermission {
+  if (@available(iOS 14.0, macOS 11.0, *)) {
+    // Keep background reads separate from the main-thread permission request.
+    CLLocationManager *manager = [[CLLocationManager alloc] init];
+#if TARGET_OS_OSX
+    GeolocatorAuthorizationReport *report = [[GeolocatorAuthorizationReport alloc] init];
+    manager.delegate = report;
+    // The delegate stops this worker's run loop. Limit the wait if locationd
+    // is unavailable, then fall back to the manager's current status.
+    if (!report.received) {
+      CFRunLoopRunInMode(kCFRunLoopDefaultMode, 5.0, false);
+    }
+    manager.delegate = nil;
+#endif
+    return manager.authorizationStatus;
+  }
+
+  // The plugin also supports OS versions before the instance property existed.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
   return [CLLocationManager authorizationStatus];
+#pragma clang diagnostic pop
 }
 
 - (void) checkPermissionInBackground:(PermissionConfirmation)completionHandler {
@@ -111,7 +150,18 @@
 }
 #endif
 
+- (void) locationManagerDidChangeAuthorization:(CLLocationManager *)manager API_AVAILABLE(ios(14.0), macos(11.0)) {
+  [self handleAuthorizationStatus:manager.authorizationStatus];
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-implementations"
 - (void) locationManager:(CLLocationManager *)manager didChangeAuthorizationStatus:(CLAuthorizationStatus)status {
+  [self handleAuthorizationStatus:status];
+}
+#pragma clang diagnostic pop
+
+- (void) handleAuthorizationStatus:(CLAuthorizationStatus)status {
   if (status == kCLAuthorizationStatusNotDetermined) {
     return;
   }
